@@ -130,13 +130,19 @@ def run():
                     f"<b>{i}. {esc(b['sym'])}</b> — {esc(b['shares'])} units (Val: ₹{esc(b['val'])})\n"
                     f"   👤 {esc(b['acq'])} | 🔍 <a href='https://{H_PROF}/company/{b['sym']}/'>Profile</a>"
                 )
-        msg = "\n".join(lines)
-        for i in range(0, len(msg), 3800):
-            post_tg(msg[i:i+3800])
+        chunk = ""
+        for line in lines:
+            if len(chunk) + len(line) + 1 > 3800:
+                post_tg(chunk.strip())
+                chunk = line + "\n"
+            else:
+                chunk += line + "\n"
+        if chunk.strip():
+            post_tg(chunk.strip())
 
     save_cache(cache)
     print(f"Flow scan done | LargeBuys={len(large_buys)} | InsiderBuys={len(insider_buys)}")
 
 if __name__ == "__main__":
     run()
-  
+    
