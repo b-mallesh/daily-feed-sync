@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       task:
-        description: 'Task (primary or flow)'
+        description: 'Task (primary, flow, or preopen)'
         required: false
         default: 'primary'
       mode:
@@ -30,17 +30,18 @@ jobs:
           python-version: '3.11'
       - run: pip install curl_cffi pypdf
       - name: Run Primary Sync
-        if: ${{ github.event.inputs.task != 'flow' }}
+        if: ${{ github.event.inputs.task == 'primary' || github.event.inputs.task == '' }}
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
           RUN_MODE: ${{ github.event.inputs.mode }}
         run: python sync_worker.py
-      - name: Run Flow Scanner
-        if: ${{ github.event.inputs.task == 'flow' }}
+      - name: Run Flow or Pre-Open Scanner
+        if: ${{ github.event.inputs.task == 'flow' || github.event.inputs.task == 'preopen' }}
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
+          RUN_TASK: ${{ github.event.inputs.task }}
         run: python flow_scanner.py
       - run: |
           git config user.name "github-actions"
