@@ -1,0 +1,58 @@
+name: Daily Feed Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 'Task (primary or flow)'
+        required: false
+        default: 'primary'
+      mode:
+        description: 'Mode (auto, live, morning_digest, night_digest)'
+        required: false
+        default: 'auto'
+
+concurrency:
+  group: daily-feed-lock
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install curl_cffi pypdf
+      - name: Run Primary Sync
+        if: ${{ github.event.inputs.task != 'flow' }}
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          RUN_MODE: ${{ github.event.inputs.mode }}
+        run: python sync_worker.py
+      - name: Run Flow Scanner
+        if: ${{ github.event.inputs.task == 'flow' }}
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+        run: python flow_scanner.py
+      - run: |
+          git config user.name "github-actions"
+          git config user.email "actions@example.com"
+          git add cache_store.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Sync cache" && git push)
+      - name: Clean up old runs
+        if: always()
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          retain_days: 0
+          keep_minimum_runs: 15
+          
