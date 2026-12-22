@@ -44,26 +44,65 @@ def post_tg(text):
 def esc(s):
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-def run():
-    now = get_ist_now()
+def send_chunked(lines):
+    chunk = ""
+    for line in lines:
+        if len(chunk) + len(line) + 1 > 3800:
+            post_tg(chunk.strip())
+            chunk = line + "\n"
+        else:
+            chunk += line + "\n"
+    if chunk.strip():
+        post_tg(chunk.strip())
+
+def run_preopen(sess, headers, now):
+    try:
+        data = sess.get(f"https://{ALT_WEB}/api/market-data-pre-open?key=ALL", headers=headers, timeout=15).json().get("data", list())
+    except Exception as e:
+        print("Preopen fetch error:", e)
+        return
+
+    picks = list()
+    for item in data:
+        meta = item.get("metadata", dict())
+        detail = item.get("detail", dict()).get("preOpenMarket", dict())
+        sym = str(meta.get("symbol", "")).strip()
+        try:
+            pchg = float(meta.get("pChange", 0))
+            px = float(meta.get("lastPrice", 0))
+            buy_q = float(detail.get("totalBuyQuantity", 0))
+            sell_q = float(detail.get("totalSellQuantity", 0))
+            turnover = float(meta.get("totalTurnover", 0)) / 10_000_000.0
+        except (ValueError, TypeError):
+            continue
+
+        # Ideal gap-up zone (2% to 6.5%) with strong buyer dominance and >= ₹1 Cr pre-open turnover
+        if 2.0 <= pchg <= 6.5 and buy_q > (sell_q * 1.5) and turnover >= 1.0:
+            ratio = (buy_q / sell_q) if sell_q > 0 else 99.0
+            picks.append({"sym": sym, "pchg": pchg, "px": px, "ratio": ratio, "to": turnover})
+
+    picks.sort(key=lambda x: x["to"], reverse=True)
+    if not picks:
+        post_tg(f"🌅 <b>Pre-Open Scanner ({now.strftime('%d-%b-%Y')})</b>\n\nNo clean 2%–6.5% gap-up setups today.")
+        return
+
+    lines = [f"🌅 <b>Pre-Open Gap-Up Watchlist ({now.strftime('%d-%b-%Y')})</b>\n"]
+    for i, p in enumerate(picks[:15], 1):
+        lines.append(
+            f"<b>{i}. {esc(p['sym'])}</b> (<b>+{p['pchg']:.2f}%</b> @ ₹{p['px']:,.2f})\n"
+            f"   📊 Buy/Sell: {p['ratio']:.1f}x | Turnover: ₹{p['to']:.1f} Cr | 🔍 <a href='https://{H_PROF}/company/{p['sym']}/'>Screener</a>\n"
+        )
+    send_chunked(lines)
+    print(f"Preopen done | Matches={len(picks)}")
+
+def run_eod_flow(sess, headers, now, cache):
     today_tag = now.strftime("%Y%m%d")
-    cache = load_cache()
-
-    sess = requests.Session(impersonate="chrome")
-    headers = {
-        "Referer": f"https://{ALT_WEB}/",
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    sess.get(f"https://{ALT_WEB}/", headers=headers, timeout=15)
-
     large_buys = list()
     try:
         ld = sess.get(f"https://{ALT_WEB}/api/snapshot-capital-market-largedeal", headers=headers, timeout=15).json()
-        for dtype, key in [("Large-A", "BULK_DEALS_DATA"), ("Large-B", "BLOCK_DEALS_DATA")]:
+        for dtype, key in [("Bulk", "BULK_DEALS_DATA"), ("Block", "BLOCK_DEALS_DATA")]:
             for row in ld.get(key, list()):
-                side = str(row.get("buySell", "")).upper().strip()
-                if side != "BUY":
+                if str(row.get("buySell", "")).upper().strip() != "BUY":
                     continue
                 sym = str(row.get("symbol", "")).strip()
                 client = str(row.get("clientName", "")).strip()
@@ -77,14 +116,7 @@ def run():
                 uid = f"LD_{today_tag}_{dtype}_{sym}_{client}_{int(qty)}"
                 if uid in cache or val_cr < MIN_DEAL_CR:
                     continue
-                large_buys.append({
-                    "type": dtype,
-                    "sym": sym,
-                    "client": client,
-                    "qty": int(qty),
-                    "px": px,
-                    "cr": val_cr,
-                })
+                large_buys.append({"type": dtype, "sym": sym, "client": client, "px": px, "cr": val_cr})
                 cache.add(uid)
     except Exception as e:
         print("Large flow fetch error:", e)
@@ -104,44 +136,49 @@ def run():
             uid = f"PIT_{today_tag}_{sym}_{acq}_{shares}"
             if uid in cache:
                 continue
-            insider_buys.append({
-                "sym": sym,
-                "acq": acq,
-                "shares": shares,
-                "val": val,
-            })
+            insider_buys.append({"sym": sym, "acq": acq, "shares": shares, "val": val})
             cache.add(uid)
     except Exception as e:
         print("Insider flow fetch error:", e)
 
     if large_buys or insider_buys:
-        lines = [f"🏦 <b>Evening Flow Summary ({now.strftime('%d-%b-%Y')})</b>\n"]
+        lines = [f"🏦 <b>Evening Big Money Summary ({now.strftime('%d-%b-%Y')})</b>\n"]
         if large_buys:
-            lines.append(f"<b>1. High-Value Acquisitions (≥₹{MIN_DEAL_CR:.0f} Cr):</b>")
+            lines.append(f"<b>💰 Big Buyer Deals (≥₹{MIN_DEAL_CR:.0f} Cr):</b>")
             for i, d in enumerate(sorted(large_buys, key=lambda x: x["cr"], reverse=True), 1):
                 lines.append(
-                    f"<b>{i}. {esc(d['sym'])}</b> — ₹{d['cr']:,.2f} Cr ({d['qty']:,} @ ₹{d['px']:,.2f})\n"
-                    f"   👤 {esc(d['client'])} | 🔍 <a href='https://{H_PROF}/company/{d['sym']}/'>Profile</a>"
+                    f"<b>{i}. {esc(d['sym'])}</b> — ₹{d['cr']:,.1f} Cr (@ ₹{d['px']:,.2f})\n"
+                    f"   👤 {esc(d['client'])} | 🔍 <a href='https://{H_PROF}/company/{d['sym']}/'>Screener</a>\n"
                 )
         if insider_buys:
-            lines.append("\n<b>2. Direct Stakeholder Acquisitions:</b>")
+            lines.append("<b>🤝 Promoter Market Buying:</b>")
             for i, b in enumerate(insider_buys, 1):
                 lines.append(
-                    f"<b>{i}. {esc(b['sym'])}</b> — {esc(b['shares'])} units (Val: ₹{esc(b['val'])})\n"
-                    f"   👤 {esc(b['acq'])} | 🔍 <a href='https://{H_PROF}/company/{b['sym']}/'>Profile</a>"
+                    f"<b>{i}. {esc(b['sym'])}</b> — {esc(b['shares'])} shares (₹{esc(b['val'])})\n"
+                    f"   👤 {esc(b['acq'])} | 🔍 <a href='https://{H_PROF}/company/{b['sym']}/'>Screener</a>\n"
                 )
-        chunk = ""
-        for line in lines:
-            if len(chunk) + len(line) + 1 > 3800:
-                post_tg(chunk.strip())
-                chunk = line + "\n"
-            else:
-                chunk += line + "\n"
-        if chunk.strip():
-            post_tg(chunk.strip())
+        send_chunked(lines)
 
     save_cache(cache)
     print(f"Flow scan done | LargeBuys={len(large_buys)} | InsiderBuys={len(insider_buys)}")
+
+def run():
+    now = get_ist_now()
+    task = os.environ.get("RUN_TASK", "flow").strip().lower()
+    cache = load_cache()
+
+    sess = requests.Session(impersonate="chrome")
+    headers = {
+        "Referer": f"https://{ALT_WEB}/",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    sess.get(f"https://{ALT_WEB}/", headers=headers, timeout=15)
+
+    if task == "preopen":
+        run_preopen(sess, headers, now)
+    else:
+        run_eod_flow(sess, headers, now, cache)
 
 if __name__ == "__main__":
     run()
