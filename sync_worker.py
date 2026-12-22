@@ -20,12 +20,12 @@ DOC_BASE = f"https://{H_WEB}/xml-data/corpfiling/AttachLive/"
 REF_URL = f"https://{H_WEB}/corporates/ann"
 
 CHANNELS = [
-    {"cat": "Company Update", "sub": "Award of Order / Receipt of Order", "label": "Primary Mandate", "parse_doc": True},
-    {"cat": "Result", "sub": "Financial Results", "label": "Periodic Report", "parse_doc": False},
-    {"cat": "Corp. Action", "sub": "Buyback", "label": "Capital Action: Buyback", "parse_doc": False},
-    {"cat": "Corp. Action", "sub": "Bonus", "label": "Capital Action: Bonus", "parse_doc": False},
-    {"cat": "Corp. Action", "sub": "Stock Split", "label": "Capital Action: Split", "parse_doc": False},
-    {"cat": "Company Update", "sub": "Press Release / Media Release", "label": "Press Release", "parse_doc": True},
+    {"cat": "Company Update", "sub": "Award of Order / Receipt of Order", "label": "Order Win", "is_order": True, "parse_doc": True},
+    {"cat": "Result", "sub": "Financial Results", "label": "Quarterly Results", "is_order": False, "parse_doc": False},
+    {"cat": "Corp. Action", "sub": "Buyback", "label": "Buyback", "is_order": False, "parse_doc": False},
+    {"cat": "Corp. Action", "sub": "Bonus", "label": "Bonus", "is_order": False, "parse_doc": False},
+    {"cat": "Corp. Action", "sub": "Stock Split", "label": "Stock Split", "is_order": False, "parse_doc": False},
+    {"cat": "Company Update", "sub": "Press Release / Media Release", "label": "Press Release", "is_order": False, "parse_doc": True},
 ]
 
 def get_ist_now():
@@ -46,7 +46,7 @@ def save_cache(ids):
 
 def parse_doc_metrics(sess, doc_name):
     if not doc_name:
-        return None, "No Doc", "Check Doc", list()
+        return None, "Not mentioned", "N/A", list()
     try:
         r = sess.get(f"{DOC_BASE}{doc_name}", timeout=15)
         reader = PdfReader(io.BytesIO(r.content))
@@ -95,35 +95,51 @@ def parse_doc_metrics(sess, doc_name):
                 raw_cr.append(cr_eq)
 
         tm = re.search(r"(?:within|period of|duration of|executed in)\s+(\d+\s*(?:months?|years?|days?|weeks?))", txt, re.I)
-        span = tm.group(1) if tm else "Check Doc"
+        span = tm.group(1) if tm else "N/A"
 
         tags = list()
         if re.search(r"\b(?:government|ministry|railways|nhai|ntpc|bhel|ongc|defence|psu|thdc)\b", txt, re.I):
-            tags.append("Public Sector")
+            tags.append("Govt/PSU")
         if re.search(r"\b(?:international|export|overseas|foreign|switzerland|usa|europe)\b", txt, re.I):
-            tags.append("Global")
+            tags.append("Export")
         if re.search(r"\b(?:related party|promoter group|subsidiary)\b", txt, re.I):
-            tags.append("Internal Group")
+            tags.append("Subsidiary/Group")
+        if re.search(r"\b(?:valuation|valued at)\b", txt, re.I):
+            tags.append("Valuation Only")
         if re.search(r"\b(?:gst|income tax|cit \(appeal\)|demand order|penalty|show cause|tribunal)\b", txt, re.I):
-            tags.append("Compliance Notice")
+            tags.append("Tax/Legal")
 
         top_cr = max(raw_cr) if raw_cr else None
-        return top_cr, (", ".join(extracted[:2]) if extracted else "Check Doc"), span, tags
+        return top_cr, (", ".join(extracted[:2]) if extracted else "Check PDF"), span, tags
     except Exception:
-        return None, "Check Doc", "Check Doc", list()
+        return None, "Check PDF", "N/A", list()
 
 def fetch_entity_stats(sess, code):
     h = {"Referer": f"https://{H_WEB}/", "Origin": f"https://{H_WEB}", "Accept": "application/json, text/plain, */*"}
+    stats = {"cap": None, "px": None, "delta": None, "pe": None, "roe": None}
     try:
         r1 = sess.get(f"https://{H_API}/BseIndiaAPI/api/StockTrading/w?flag=&quotetype=EQ&scripcode={code}", headers=h, timeout=10).json()
         r2 = sess.get(f"https://{H_API}/BseIndiaAPI/api/getScripHeaderData/w?Debtflag=&scripcode={code}&seriesid=", headers=h, timeout=10).json()
-        cap = float(str(r1.get("MktCapFull", "")).replace(",", "").strip() or 0) or None
+        stats["cap"] = float(str(r1.get("MktCapFull", "")).replace(",", "").strip() or 0) or None
         curr = r2.get("CurrRate", {})
         px = str(curr.get("LTP", "")).replace(",", "").strip()
         delta = str(curr.get("PcChg", "")).replace(",", "").strip()
-        return {"cap": cap, "px": float(px) if px else None, "delta": float(delta) if delta else None}
+        stats["px"] = float(px) if px else None
+        stats["delta"] = float(delta) if delta else None
     except Exception:
-        return None
+        pass
+
+    try:
+        html = sess.get(f"https://{H_PROF}/company/{code}/", timeout=10).text
+        pe_m = re.search(r"Stock P/E.*?<span class=\"number\">([\d,.]+)</span>", html, re.S)
+        roe_m = re.search(r"ROE.*?<span class=\"number\">([\d,.-]+)</span>", html, re.S)
+        if pe_m:
+            stats["pe"] = float(pe_m.group(1).replace(",", ""))
+        if roe_m:
+            stats["roe"] = float(roe_m.group(1).replace(",", ""))
+    except Exception:
+        pass
+    return stats
 def post_tg(text):
     if not TG_TOKEN or not TG_CHAT:
         raise ValueError("Missing TG_TOKEN or TG_CHAT")
@@ -139,55 +155,97 @@ def post_tg(text):
 def esc(s):
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+def get_simple_verdict(item):
+    why = list()
+    risk = list()
+
+    if item["is_order"]:
+        if item["ratio"] is not None and item["ratio"] >= 15.0:
+            why.append(f"Big order ({item['ratio']:.1f}% of MCap)")
+        elif item["ratio"] is not None and item["ratio"] >= 5.0:
+            why.append(f"Good order ({item['ratio']:.1f}% of MCap)")
+        elif item["ratio"] is not None:
+            risk.append(f"Small order ({item['ratio']:.1f}% of MCap)")
+        else:
+            risk.append("Order value unclear in PDF")
+    elif item["channel"] == "Quarterly Results":
+        why.append("Earnings out — check profit growth")
+    elif item["channel"] in ("Buyback", "Bonus", "Stock Split"):
+        why.append(f"{item['channel']} announced")
+    else:
+        risk.append("Press release — confirm real revenue")
+
+    if "Govt/PSU" in item["tags"] or "Export" in item["tags"]:
+        why.append("Strong client")
+    if "Subsidiary/Group" in item["tags"] or "Valuation Only" in item["tags"] or "Tax/Legal" in item["tags"]:
+        risk.append("Group/valuation/tax notice")
+
+    if item["delta"] is not None and item["delta"] >= 6.0:
+        risk.append(f"Already up {item['delta']:+.1f}% today")
+    if item["pe"] is not None and item["pe"] > 55.0:
+        risk.append(f"High P/E ({item['pe']:.0f})")
+    elif item["pe"] is not None and item["pe"] <= 30.0:
+        why.append(f"Fair P/E ({item['pe']:.0f})")
+
+    if len(why) >= 2 and not risk:
+        status = "🟢 STRONG SETUP"
+    elif why and len(risk) <= 1:
+        status = "🟡 WATCHLIST"
+    else:
+        status = "🔴 CAUTION / SKIP"
+
+    why_str = ", ".join(why) if why else "Standard filing"
+    risk_str = ", ".join(risk) if risk else "None major"
+    return status, why_str, risk_str
+
 def send_live_item(item):
     doc_url = f"{DOC_BASE}{item['doc']}" if item["doc"] else REF_URL
     prof_url = f"https://{H_PROF}/company/{item['code']}/"
+    status, why_str, risk_str = get_simple_verdict(item)
 
-    if item["ratio"] is not None and item["ratio"] >= 15.0:
-        header = f"🔥 <b>HIGH IMPACT SIGNAL ({item['ratio']:.1f}% Ratio)</b>"
-    elif item["ratio"] is not None and item["ratio"] >= 5.0:
-        header = f"⚡ <b>MODERATE SIGNAL ({item['ratio']:.1f}% Ratio)</b>"
+    if item["is_order"] and item["ratio"] is not None and item["ratio"] >= 15.0:
+        top = f"🔥 <b>BIG ORDER ({item['ratio']:.1f}% of MCap)</b>"
+    elif item["is_order"] and item["ratio"] is not None and item["ratio"] >= 5.0:
+        top = f"⚡ <b>GOOD ORDER ({item['ratio']:.1f}% of MCap)</b>"
     else:
-        header = f"📡 <b>{esc(item['channel'])} Signal</b>"
+        top = f"📌 <b>{esc(item['channel'].upper())}</b>"
 
-    cap_str = f"₹{item['cap']:,.0f} Cr" if item["cap"] else "N/A"
-    ratio_str = f" (<b>{item['ratio']:.2f}% Ratio</b>)" if item["ratio"] is not None else ""
-    base_line = f"📊 <b>Base Size:</b> {cap_str}{ratio_str}\n" if item["cap"] else ""
-    px_line = f"📈 <b>Current:</b> ₹{item['px']:,.2f} ({item['delta']:+.2f}%)\n" if (item["px"] is not None and item["delta"] is not None) else ""
-    fig_line = f"💰 <b>Figure:</b> {esc(item['val'])}\n" if item["val"] not in ("No Doc", "N/A") else ""
-    span_line = f"⏳ <b>Span:</b> {esc(item['span'])}\n" if item["span"] not in ("Check Doc", "N/A") else ""
-    tag_line = f"🏷️ <b>Tags:</b> {esc(' | '.join(item['tags']))}\n" if item["tags"] else ""
+    px_txt = f"₹{item['px']:,.2f} ({item['delta']:+.2f}%)" if (item["px"] is not None and item["delta"] is not None) else "N/A"
+    cap_txt = f"₹{item['cap']:,.0f} Cr" if item["cap"] else "N/A"
+    pe_txt = f" | P/E: {item['pe']:.1f}" if item["pe"] is not None else ""
+    roe_txt = f" | ROE: {item['roe']:.1f}%" if item["roe"] is not None else ""
+    val_line = f"💰 <b>Value:</b> {esc(item['val'])}\n" if item["val"] not in ("Not mentioned", "N/A") else ""
+    tag_line = f"🏷️ <b>Tags:</b> {esc(', '.join(item['tags']))}\n" if item["tags"] else ""
 
     msg = (
-        f"{header}\n\n"
-        f"📌 <b>Entity:</b> {esc(item['name'])} (<code>{esc(item['code'])}</code>)\n"
-        f"📂 <b>Channel:</b> {esc(item['channel'])}\n"
-        f"{fig_line}{base_line}{px_line}{span_line}{tag_line}"
-        f"🕒 <b>Logged:</b> {esc(item['dt'])}\n"
-        f"📝 <b>Note:</b> {esc(item['head'])}\n\n"
-        f"📄 <a href='{doc_url}'>Source Doc</a> | 🔍 <a href='{prof_url}'>Profile</a>"
+        f"{top}\n"
+        f"<b>{esc(item['name'])}</b> (<code>{esc(item['code'])}</code>)\n\n"
+        f"{val_line}"
+        f"📊 <b>MCap:</b> {cap_txt}{pe_txt}{roe_txt}\n"
+        f"📈 <b>Price:</b> {px_txt}\n"
+        f"{tag_line}\n"
+        f"🧭 <b>Setup:</b> <b>{status}</b>\n"
+        f"✅ <b>Why:</b> {esc(why_str)}\n"
+        f"⚠️ <b>Risk:</b> {esc(risk_str)}\n\n"
+        f"📝 {esc(item['head'])}\n"
+        f"📄 <a href='{doc_url}'>PDF</a> | 🔍 <a href='{prof_url}'>Screener</a>"
     )
     post_tg(msg)
 
 def send_digest(items, title):
     if not items:
-        post_tg(f"📅 <b>{esc(title)}</b>\n\nNo new items recorded in this window.")
+        post_tg(f"📅 <b>{esc(title)}</b>\n\nNo new updates.")
         return
-    header = f"📅 <b>{esc(title)}</b> ({len(items)} items)\n\n"
-    chunk = header
+    chunk = f"📅 <b>{esc(title)}</b> ({len(items)})\n\n"
     for i, it in enumerate(items, 1):
-        if it["ratio"] is not None and it["ratio"] >= 15.0:
-            ratio_tag = f" | 🔥 {it['ratio']:.1f}%"
-        elif it["ratio"] is not None and it["ratio"] >= 5.0:
-            ratio_tag = f" | ⚡ {it['ratio']:.1f}%"
-        else:
-            ratio_tag = ""
-        fig_tag = f" — {esc(it['val'])}" if it["val"] not in ("No Doc", "Check Doc", "N/A") else ""
+        status, _, _ = get_simple_verdict(it)
+        val_txt = f" | {esc(it['val'])}" if it["val"] not in ("Not mentioned", "Check PDF", "N/A") else ""
         doc_url = f"{DOC_BASE}{it['doc']}" if it["doc"] else REF_URL
         entry = (
-            f"<b>{i}. [{esc(it['channel'])}] {esc(it['name'])}</b> (<code>{esc(it['code'])}</code>){fig_tag}{ratio_tag}\n"
-            f"   🕒 {esc(it['dt'])} | 📝 {esc(it['head'][:95])}\n"
-            f"   📄 <a href='{doc_url}'>Doc</a> | 🔍 <a href='https://{H_PROF}/company/{it['code']}/'>Profile</a>\n"
+            f"<b>{i}. {esc(it['name'])}</b> — {status}\n"
+            f"   {esc(it['channel'])}{val_txt}\n"
+            f"   {esc(it['head'][:90])}\n"
+            f"   📄 <a href='{doc_url}'>PDF</a> | 🔍 <a href='https://{H_PROF}/company/{it['code']}/'>Screener</a>\n\n"
         )
         if len(chunk) + len(entry) > 3800:
             post_tg(chunk.strip())
@@ -254,6 +312,7 @@ def run():
 
             collected.append({
                 "channel": ch["label"],
+                "is_order": ch["is_order"],
                 "name": row.get("SLONGNAME", "").strip(),
                 "code": code,
                 "head": row.get("HEADLINE", "").strip(),
@@ -265,14 +324,16 @@ def run():
                 "cap": cap,
                 "px": stats["px"] if stats else None,
                 "delta": stats["delta"] if stats else None,
+                "pe": stats["pe"] if stats else None,
+                "roe": stats["roe"] if stats else None,
                 "ratio": ratio,
             })
             cache.add(nid)
 
     if mode == "morning_digest":
-        send_digest(collected, f"Morning Feed Summary (12:00 AM - 8:30 AM | {now.strftime('%d-%b-%Y')})")
+        send_digest(collected, f"Morning Summary ({now.strftime('%d-%b-%Y')})")
     elif mode == "night_digest":
-        send_digest(collected, f"End-of-Day Feed Summary ({now.strftime('%d-%b-%Y %I:%M %p')})")
+        send_digest(collected, f"Night Summary ({now.strftime('%d-%b-%Y %I:%M %p')})")
     else:
         for item in collected:
             send_live_item(item)
@@ -282,5 +343,4 @@ def run():
 
 if __name__ == "__main__":
     run()
-    
     
