@@ -173,7 +173,8 @@ def send_digest(items, title):
     if not items:
         post_tg(f"📅 <b>{esc(title)}</b>\n\nNo new items recorded in this window.")
         return
-    lines = [f"📅 <b>{esc(title)}</b> ({len(items)} items)\n"]
+    header = f"📅 <b>{esc(title)}</b> ({len(items)} items)\n\n"
+    chunk = header
     for i, it in enumerate(items, 1):
         if it["ratio"] is not None and it["ratio"] >= 15.0:
             ratio_tag = f" | 🔥 {it['ratio']:.1f}%"
@@ -183,14 +184,18 @@ def send_digest(items, title):
             ratio_tag = ""
         fig_tag = f" — {esc(it['val'])}" if it["val"] not in ("No Doc", "Check Doc", "N/A") else ""
         doc_url = f"{DOC_BASE}{it['doc']}" if it["doc"] else REF_URL
-        lines.append(
+        entry = (
             f"<b>{i}. [{esc(it['channel'])}] {esc(it['name'])}</b> (<code>{esc(it['code'])}</code>){fig_tag}{ratio_tag}\n"
             f"   🕒 {esc(it['dt'])} | 📝 {esc(it['head'][:95])}\n"
-            f"   📄 <a href='{doc_url}'>Doc</a> | 🔍 <a href='https://{H_PROF}/company/{it['code']}/'>Profile</a>"
+            f"   📄 <a href='{doc_url}'>Doc</a> | 🔍 <a href='https://{H_PROF}/company/{it['code']}/'>Profile</a>\n"
         )
-    msg = "\n".join(lines)
-    for i in range(0, len(msg), 3800):
-        post_tg(msg[i:i+3800])
+        if len(chunk) + len(entry) > 3800:
+            post_tg(chunk.strip())
+            chunk = entry
+        else:
+            chunk += entry
+    if chunk.strip():
+        post_tg(chunk.strip())
 
 def get_run_mode(now):
     m = os.environ.get("RUN_MODE", "").strip().lower()
@@ -277,4 +282,5 @@ def run():
 
 if __name__ == "__main__":
     run()
+    
     
