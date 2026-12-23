@@ -1,4 +1,5 @@
 import os
+import re
 import json
 from datetime import datetime, timezone, timedelta
 from curl_cffi import requests
@@ -55,6 +56,30 @@ def send_chunked(lines):
     if chunk.strip():
         post_tg(chunk.strip())
 
+def get_quick_stats(sess, sym):
+    out = {"cap": "N/A", "pe": "N/A", "ebitda": "N/A", "roce": "N/A"}
+    try:
+        html = sess.get(f"https://{H_PROF}/company/{sym}/", timeout=10).text
+        m_cap = re.search(r"Market Cap.*?<span class=\"number\">([\d,.]+)</span>", html, re.S)
+        m_pe = re.search(r"Stock P/E.*?<span class=\"number\">([\d,.]+)</span>", html, re.S)
+        m_roce = re.search(r"ROCE.*?<span class=\"number\">([\d,.-]+)</span>", html, re.S)
+        if m_cap:
+            out["cap"] = f"₹{m_cap.group(1)}Cr"
+        if m_pe:
+            out["pe"] = m_pe.group(1)
+        if m_roce:
+            out["roce"] = f"{m_roce.group(1)}%"
+        q_sec = re.search(r"id=\"quarters\".*?</table>", html, re.S)
+        if q_sec:
+            op_row = re.search(r"(?:Operating Profit|Financing Profit).*?</tr>", q_sec.group(0), re.S)
+            if op_row:
+                nums = re.findall(r"<td[^>]*>\s*([-+]?[\d,.]+)\s*</td>", op_row.group(0))
+                if nums:
+                    out["ebitda"] = f"₹{nums[-1].strip()}Cr"
+    except Exception:
+        pass
+    return f"MCap: {out['cap']} | P/E: {out['pe']} | EBITDA(Q): {out['ebitda']} | ROCE: {out['roce']}"
+
 def run_preopen(sess, headers, now):
     try:
         data = sess.get(f"https://{ALT_WEB}/api/market-data-pre-open?key=ALL", headers=headers, timeout=15).json().get("data", list())
@@ -87,9 +112,11 @@ def run_preopen(sess, headers, now):
 
     lines = [f"🌅 <b>Pre-Open Gap-Up Watchlist ({now.strftime('%d-%b-%Y')})</b>\n"]
     for i, p in enumerate(picks[:15], 1):
+        f_line = get_quick_stats(sess, p["sym"])
         lines.append(
             f"<b>{i}. {esc(p['sym'])}</b> (<b>+{p['pchg']:.2f}%</b> @ ₹{p['px']:,.2f})\n"
-            f"   📊 Buy/Sell: {p['ratio']:.1f}x | Turnover: ₹{p['to']:.1f} Cr | 🔍 <a href='https://{H_PROF}/company/{p['sym']}/'>Screener</a>\n"
+            f"   📊 {esc(f_line)}\n"
+            f"   ⚡ Buy/Sell: {p['ratio']:.1f}x | Turnover: ₹{p['to']:.1f} Cr | 🔍 <a href='https://{H_PROF}/company/{p['sym']}/'>Screener</a>\n"
         )
     send_chunked(lines)
     print(f"Preopen done | Matches={len(picks)}")
@@ -143,7 +170,6 @@ def run_eod_flow(sess, headers, now, cache):
     if large_buys or insider_buys:
         lines = [f"🏦 <b>Evening Big Money Summary ({now.strftime('%d-%b-%Y')})</b>\n"]
         if large_buys:
-            # Group all deals under each company symbol and sort companies by total ₹ Cr bought
             grouped = dict()
             for d in large_buys:
                 grouped.setdefault(d["sym"], list()).append(d)
@@ -159,8 +185,10 @@ def run_eod_flow(sess, headers, now, cache):
                 deals = sorted(grouped[sym], key=lambda x: x["cr"], reverse=True)
                 total_cr = sum(x["cr"] for x in deals)
                 header_tag = f"Total: ₹{total_cr:,.1f} Cr ({len(deals)} deals)" if len(deals) > 1 else f"₹{total_cr:,.1f} Cr"
+                f_line = get_quick_stats(sess, sym)
                 lines.append(
-                    f"<b>{i}. {esc(sym)}</b> — <b>{header_tag}</b> | 🔍 <a href='https://{H_PROF}/company/{sym}/'>Screener</a>"
+                    f"<b>{i}. {esc(sym)}</b> — <b>{header_tag}</b> | 🔍 <a href='https://{H_PROF}/company/{sym}/'>Screener</a>\n"
+                    f"   📊 {esc(f_line)}"
                 )
                 for d in deals:
                     lines.append(
@@ -175,7 +203,11 @@ def run_eod_flow(sess, headers, now, cache):
 
             lines.append("<b>🤝 Promoter Market Buying (Grouped by Stock):</b>")
             for i, sym in enumerate(sorted(grouped_pit.keys()), 1):
-                lines.append(f"<b>{i}. {esc(sym)}</b> | 🔍 <a href='https://{H_PROF}/company/{sym}/'>Screener</a>")
+                f_line = get_quick_stats(sess, sym)
+                lines.append(
+                    f"<b>{i}. {esc(sym)}</b> | 🔍 <a href='https://{H_PROF}/company/{sym}/'>Screener</a>\n"
+                    f"   📊 {esc(f_line)}"
+                )
                 for b in grouped_pit[sym]:
                     lines.append(f"   • {esc(b['shares'])} shares (₹{esc(b['val'])}) — {esc(b['acq'])}")
                 lines.append("")
