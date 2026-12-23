@@ -76,7 +76,6 @@ def run_preopen(sess, headers, now):
         except (ValueError, TypeError):
             continue
 
-        # Ideal gap-up zone (2% to 6.5%) with strong buyer dominance and >= ₹1 Cr pre-open turnover
         if 2.0 <= pchg <= 6.5 and buy_q > (sell_q * 1.5) and turnover >= 1.0:
             ratio = (buy_q / sell_q) if sell_q > 0 else 99.0
             picks.append({"sym": sym, "pchg": pchg, "px": px, "ratio": ratio, "to": turnover})
@@ -144,19 +143,43 @@ def run_eod_flow(sess, headers, now, cache):
     if large_buys or insider_buys:
         lines = [f"🏦 <b>Evening Big Money Summary ({now.strftime('%d-%b-%Y')})</b>\n"]
         if large_buys:
-            lines.append(f"<b>💰 Big Buyer Deals (≥₹{MIN_DEAL_CR:.0f} Cr):</b>")
-            for i, d in enumerate(sorted(large_buys, key=lambda x: x["cr"], reverse=True), 1):
+            # Group all deals under each company symbol and sort companies by total ₹ Cr bought
+            grouped = dict()
+            for d in large_buys:
+                grouped.setdefault(d["sym"], list()).append(d)
+
+            sorted_syms = sorted(
+                grouped.keys(),
+                key=lambda s: sum(x["cr"] for x in grouped[s]),
+                reverse=True,
+            )
+
+            lines.append(f"<b>💰 Big Buyer Deals (≥₹{MIN_DEAL_CR:.0f} Cr, Grouped by Stock):</b>")
+            for i, sym in enumerate(sorted_syms, 1):
+                deals = sorted(grouped[sym], key=lambda x: x["cr"], reverse=True)
+                total_cr = sum(x["cr"] for x in deals)
+                header_tag = f"Total: ₹{total_cr:,.1f} Cr ({len(deals)} deals)" if len(deals) > 1 else f"₹{total_cr:,.1f} Cr"
                 lines.append(
-                    f"<b>{i}. {esc(d['sym'])}</b> — ₹{d['cr']:,.1f} Cr (@ ₹{d['px']:,.2f})\n"
-                    f"   👤 {esc(d['client'])} | 🔍 <a href='https://{H_PROF}/company/{d['sym']}/'>Screener</a>\n"
+                    f"<b>{i}. {esc(sym)}</b> — <b>{header_tag}</b> | 🔍 <a href='https://{H_PROF}/company/{sym}/'>Screener</a>"
                 )
+                for d in deals:
+                    lines.append(
+                        f"   • [{d['type']}] ₹{d['cr']:,.1f} Cr (@ ₹{d['px']:,.2f}) — {esc(d['client'])}"
+                    )
+                lines.append("")
+
         if insider_buys:
-            lines.append("<b>🤝 Promoter Market Buying:</b>")
-            for i, b in enumerate(insider_buys, 1):
-                lines.append(
-                    f"<b>{i}. {esc(b['sym'])}</b> — {esc(b['shares'])} shares (₹{esc(b['val'])})\n"
-                    f"   👤 {esc(b['acq'])} | 🔍 <a href='https://{H_PROF}/company/{b['sym']}/'>Screener</a>\n"
-                )
+            grouped_pit = dict()
+            for b in insider_buys:
+                grouped_pit.setdefault(b["sym"], list()).append(b)
+
+            lines.append("<b>🤝 Promoter Market Buying (Grouped by Stock):</b>")
+            for i, sym in enumerate(sorted(grouped_pit.keys()), 1):
+                lines.append(f"<b>{i}. {esc(sym)}</b> | 🔍 <a href='https://{H_PROF}/company/{sym}/'>Screener</a>")
+                for b in grouped_pit[sym]:
+                    lines.append(f"   • {esc(b['shares'])} shares (₹{esc(b['val'])}) — {esc(b['acq'])}")
+                lines.append("")
+
         send_chunked(lines)
 
     save_cache(cache)
